@@ -101,28 +101,74 @@ private:
   bool has_2sm_tcgen5mma_ = false;
 };
 
+static bool HasTmemAlloc(const SBlock &block) {
+  auto is_tmem = [](const Buffer &buffer) {
+    const auto *ptr_type = buffer->data->type_annotation.as<PointerTypeNode>();
+    return ptr_type != nullptr && ptr_type->storage_scope == "shared.tmem";
+  };
+  for (const Buffer &buffer : block->alloc_buffers) {
+    if (is_tmem(buffer)) {
+      return true;
+    }
+  }
+  for (const MatchBufferRegion &match_buffer : block->match_buffers) {
+    if (is_tmem(match_buffer->buffer)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 class Tcgen5_2SmAnnotator : public StmtExprMutator {
 public:
-  explicit Tcgen5_2SmAnnotator() {}
+  explicit Tcgen5_2SmAnnotator(bool fallback_mode = false)
+      : fallback_mode_(fallback_mode) {}
+
+  bool annotated_any() const { return annotated_any_; }
 
 private:
   Stmt VisitStmt_(const SBlockRealizeNode *op) final {
-    Stmt new_realize = StmtExprMutator::VisitStmt_(op);
-    if (root_block_annotated_)
+    if (fallback_mode_) {
+      // Fallback for synthetic IR without tilelang_root or shared.tmem:
+      // annotate the outermost non-"root" block (or "root" if none exists).
+      if (!annotated_any_ && op->block->name_hint != "root") {
+        SBlock block = op->block;
+        block.CopyOnWrite()->annotations.Set(attr::kUse2Cta,
+                                             IntImm(DataType::Int(32), 1));
+        annotated_any_ = true;
+        return SBlockRealize(op->iter_values, op->predicate, block);
+      }
+      Stmt new_realize = StmtExprMutator::VisitStmt_(op);
+      if (!annotated_any_) {
+        const auto *realize = new_realize.as<SBlockRealizeNode>();
+        ICHECK(realize);
+        SBlock block = realize->block;
+        block.CopyOnWrite()->annotations.Set(attr::kUse2Cta,
+                                             IntImm(DataType::Int(32), 1));
+        annotated_any_ = true;
+        return SBlockRealize(realize->iter_values, realize->predicate, block);
+      }
       return new_realize;
+    }
+
+    Stmt new_realize = StmtExprMutator::VisitStmt_(op);
     const auto *realize = new_realize.as<SBlockRealizeNode>();
     ICHECK(realize);
     SBlock block = realize->block;
-    SBlockNode *n = block.CopyOnWrite();
-    // Set block attr: {use_2cta: 1}
-    // lower_shared_tmem.cc will depend on this to allocate/deallocate tmem with
-    // 2cta.
-    n->annotations.Set(attr::kUse2Cta, IntImm(DataType::Int(32), 1));
-    root_block_annotated_ = true;
-    return SBlockRealize(realize->iter_values, realize->predicate, block);
+    if (block->name_hint == "tilelang_root" || HasTmemAlloc(block)) {
+      SBlockNode *n = block.CopyOnWrite();
+      // Set block attr: {use_2cta: 1}
+      // lower_shared_tmem.cc will depend on this to allocate/deallocate tmem
+      // with 2cta.
+      n->annotations.Set(attr::kUse2Cta, IntImm(DataType::Int(32), 1));
+      annotated_any_ = true;
+      return SBlockRealize(realize->iter_values, realize->predicate, block);
+    }
+    return new_realize;
   }
 
-  bool root_block_annotated_ = false;
+  bool fallback_mode_;
+  bool annotated_any_ = false;
 };
 
 using namespace tirx::transform;
@@ -141,6 +187,10 @@ tvm::transform::Pass LowerBlackwell2SM() {
       // Annotate block attr for using 2cta tcgen5
       Tcgen5_2SmAnnotator annotator;
       body = annotator(std::move(body));
+      if (!annotator.annotated_any()) {
+        Tcgen5_2SmAnnotator fallback_annotator(/*fallback_mode=*/true);
+        body = fallback_annotator(std::move(body));
+      }
     }
     return PrimFunc(f->params, body, f->ret_type, f->buffer_map, f->attrs);
   };
