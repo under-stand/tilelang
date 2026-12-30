@@ -2249,13 +2249,22 @@ Stmt Copy::LowerBulk(const CopyNode &op, const LowerArgs &lower_args,
                       multicast, regular_or_noop);
   };
 
+  bool has_use_2cta_ann = false;
+  if (auto val = annotations.Get("use_2cta")) {
+    if (const auto *imm = val.value().as<IntImmNode>()) {
+      has_use_2cta_ann = imm->value != 0;
+    }
+  }
+  bool use_2cta_tma = TargetIsSm100(lower_args.target) && is_load &&
+                      (has_use_2cta_ann || is_cluster_barrier);
+
   Stmt tma_copy;
   if (plan.rest_size > 1) {
     Var loop_var("i", DataType::Int(32));
     int loop_extent = plan.rest_size;
     Array<PrimExpr> args = make_args(loop_var);
     Map<String, ObjectRef> ann;
-    if (is_cluster_barrier && TargetIsSm100(lower_args.target) && is_load) {
+    if (use_2cta_tma) {
       ann.Set("use_2cta", IntImm(DataType::Int(32), 1));
     }
     tma_copy = For(loop_var, 0, loop_extent, ForKind::kUnrolled,
@@ -2269,9 +2278,7 @@ Stmt Copy::LowerBulk(const CopyNode &op, const LowerArgs &lower_args,
   } else {
     Array<PrimExpr> args = make_args(std::nullopt);
     Map<String, ObjectRef> ann;
-    if (TargetIsSm100(lower_args.target) && is_load &&
-        (annotations.find("use_2cta") != annotations.end() ||
-         is_cluster_barrier)) {
+    if (use_2cta_tma) {
       ann.Set("use_2cta", IntImm(DataType::Int(32), 1));
     }
     tma_copy = Evaluate(Call(DataType::Handle(), tma_op, args, ann));
